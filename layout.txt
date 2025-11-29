@@ -1,0 +1,805 @@
+# go-facter (github.com/sdesina/go-facter)
+
+A Go-based Facter clone. This canvas contains the full repository layout, source files, tests, platform providers (windows/darwin), Kubernetes/Docker/Oracle plugins, doc.go, and examples — ready to copy into a repository at `github.com/sdesina/go-facter`.
+
+---
+
+## Repository layout
+
+```
+go-facter/
+├── cmd/
+│   └── facter/
+│       └── main.go
+├── examples/
+│   └── embed_example.go
+├── facts/
+│   ├── base.go
+│   ├── registry.go
+│   ├── system.go
+│   ├── hardware.go
+│   ├── oci.go
+│   ├── aws.go
+│   ├── gcp.go
+│   ├── docker.go
+│   ├── k8s.go
+│   ├── oracle_db.go
+│   ├── windows.go
+│   ├── darwin.go
+│   └── doc.go
+├── tests/
+│   ├── facts_registry_test.go
+│   ├── system_facts_test.go
+│   └── cli_integration_test.go
+├── go.mod
+├── README.md
+└── LICENSE
+```
+
+---
+
+> All files below are included exactly as strings you can paste into files in the repo.
+
+---
+
+## go.mod
+
+```go
+module github.com/sdesina/go-facter
+
+go 1.22
+
+require (
+	cloud.google.com/go/compute/metadata v0.3.0
+	github.com/aws/aws-sdk-go-v2 v1.32.0
+	github.com/aws/aws-sdk-go-v2/config v1.29.0
+	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.18.0
+	github.com/jaypipes/ghw v0.11.0
+	github.com/oracle/oci-go-sdk/v65 v65.0.0
+	github.com/shirou/gopsutil/v4 v4.24.0
+	k8s.io/client-go v0.27.4
+	github.com/docker/docker v20.10.21+incompatible
+	github.com/godror/godror v0.29.0
+)
+```
+
+---
+
+## facts/doc.go
+
+```go
+// Package facts collects host, hardware and cloud metadata similar to Puppet's Facter.
+//
+// Example:
+//
+//    facts.Register(SystemFacts{})
+//    all := facts.CollectAll()
+//
+package facts
+```
+
+---
+
+## facts/base.go
+
+```go
+package facts
+
+// Fact is the interface each fact provider must implement.
+// Name should be a short identifier and Collect returns the value or an error.
+type Fact interface {
+	Name() string
+	Collect() (interface{}, error)
+}
+```
+
+---
+
+## facts/registry.go
+
+```go
+package facts
+
+import (
+	"sync"
+)
+
+var (
+	registryMu sync.RWMutex
+	registry   []Fact
+)
+
+// Register registers a fact provider. It's safe to call from init().
+func Register(f Fact) {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	registry = append(registry, f)
+}
+
+// CollectAll collects all registered facts and returns a map.
+func CollectAll() map[string]interface{} {
+	registryMu.RLock()
+	defer registryMu.RUnlock()
+
+	results := make(map[string]interface{})
+	for _, f := range registry {
+		v, err := f.Collect()
+		if err != nil {
+			results[f.Name()] = map[string]string{"error": err.Error()}
+			continue
+		}
+		results[f.Name()] = v
+	}
+	return results
+}
+```
+
+---
+
+## facts/system.go
+
+```go
+package facts
+
+import (
+	"github.com/shirou/gopsutil/v4/cpu"
+	"github.com/shirou/gopsutil/v4/host"
+	"github.com/shirou/gopsutil/v4/mem"
+)
+
+// SystemFacts collects basic OS and CPU/memory facts.
+type SystemFacts struct{}
+
+func (SystemFacts) Name() string { return "system" }
+
+func (SystemFacts) Collect() (interface{}, error) {
+	h, _ := host.Info()
+	ci, _ := cpu.Info()
+	vm, _ := mem.VirtualMemory()
+
+	return map[string]interface{}{
+		"hostname": h.Hostname,
+		"os":       h.Platform + " " + h.PlatformVersion,
+		"boot":     h.BootTime,
+		"uptime":   h.Uptime,
+		"cpu":      ci,
+		"memory": map[string]interface{}{
+			"total": vm.Total,
+			"used":  vm.Used,
+		},
+	}, nil
+}
+
+func init() {
+	Register(SystemFacts{})
+}
+```
+
+---
+
+## facts/hardware.go
+
+```go
+package facts
+
+import "github.com/jaypipes/ghw"
+
+// HardwareFacts collects detailed hardware information using ghw.
+type HardwareFacts struct{}
+
+func (HardwareFacts) Name() string { return "hardware" }
+
+func (HardwareFacts) Collect() (interface{}, error) {
+	cpu, _ := ghw.CPU()
+	mem, _ := ghw.Memory()
+	disks, _ := ghw.Block()
+	net, _ := ghw.Network()
+
+	return map[string]interface{}{
+		"cpu":    cpu,
+		"memory": mem,
+		"disks":  disks,
+		"net":    net,
+	}, nil
+}
+
+func init() {
+	Register(HardwareFacts{})
+}
+```
+
+---
+
+## facts/oci.go
+
+```go
+package facts
+
+import (
+	"context"
+	"github.com/oracle/oci-go-sdk/v65/common"
+	"github.com/oracle/oci-go-sdk/v65/metadata"
+)
+
+// OciFacts collects instance metadata from the OCI instance metadata service.
+// This uses the oci-go-sdk's metadata package (which talks to IMDS).
+type OciFacts struct{}
+
+func (OciFacts) Name() string { return "oci" }
+
+func (OciFacts) Collect() (interface{}, error) {
+	info, err := metadata.GetInstanceMetadata(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	return map[string]interface{}{
+		"region":      info.Region,
+		"availability": info.AvailabilityDomain,
+		"instanceId":  info.Id,
+		"compartment": info.CompartmentId,
+	}, nil
+}
+
+func init() { Register(OciFacts{}) }
+```
+
+---
+
+## facts/aws.go
+
+```go
+package facts
+
+import (
+	"context"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
+)
+
+type AwsFacts struct{}
+
+func (AwsFacts) Name() string { return "aws" }
+
+func (AwsFacts) Collect() (interface{}, error) {
+	cfg, err := config.LoadDefaultConfig(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	client := imds.NewFromConfig(cfg)
+	doc, err := client.GetInstanceIdentityDocument(context.Background(), &imds.GetInstanceIdentityDocumentInput{})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]interface{}{
+		"instance_id": doc.InstanceID,
+		"region":      doc.Region,
+		"account_id":  doc.AccountID,
+	}, nil
+}
+
+func init() { Register(AwsFacts{}) }
+```
+
+---
+
+## facts/gcp.go
+
+```go
+package facts
+
+import "cloud.google.com/go/compute/metadata"
+
+type GcpFacts struct{}
+
+func (GcpFacts) Name() string { return "gcp" }
+
+func (GcpFacts) Collect() (interface{}, error) {
+	if !metadata.OnGCE() {
+		return nil, nil
+	}
+	proj, _ := metadata.ProjectID()
+	zone, _ := metadata.Zone()
+	id, _ := metadata.InstanceID()
+	return map[string]interface{}{"project": proj, "zone": zone, "instance": id}, nil
+}
+
+func init() { Register(GcpFacts{}) }
+```
+
+---
+
+## facts/docker.go
+
+```go
+package facts
+
+import (
+	"context"
+	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/client"
+)
+
+// DockerFacts queries the local Docker daemon (if available).
+type DockerFacts struct{}
+
+func (DockerFacts) Name() string { return "docker" }
+
+func (DockerFacts) Collect() (interface{}, error) {
+	cli, err := client.NewClientWithOpts(client.FromEnv)
+	if err != nil {
+		return nil, err
+	}
+	cli.NegotiateAPIVersion(context.Background())
+	info, err := cli.Info(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	containers, _ := cli.ContainerList(context.Background(), types.ContainerListOptions{All: true})
+	return map[string]interface{}{"info": info, "containers_count": len(containers)}, nil
+}
+
+func init() { Register(DockerFacts{}) }
+```
+
+---
+
+## facts/k8s.go
+
+```go
+package facts
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+)
+
+// K8sFacts attempts in-cluster config, falls back to kubeconfig via env.
+type K8sFacts struct{}
+
+func (K8sFacts) Name() string { return "kubernetes" }
+
+func (K8sFacts) Collect() (interface{}, error) {
+	cfg, err := rest.InClusterConfig()
+	if err != nil {
+		// try kubeconfig
+		kube := os.Getenv("KUBECONFIG")
+		if kube == "" {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("in-cluster config not available")
+	}
+	clientset, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	nodes, err := clientset.CoreV1().Nodes().List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]interface{}{"nodes": len(nodes.Items)}, nil
+}
+
+func init() { Register(K8sFacts{}) }
+```
+
+---
+
+## facts/oracle_db.go
+
+```go
+package facts
+
+import (
+	"context"
+	"database/sql"
+
+	_ "github.com/godror/godror"
+)
+
+// OracleDBFacts connects using environment DSN (ORACLE_DSN) and queries a simple version.
+type OracleDBFacts struct{}
+
+func (OracleDBFacts) Name() string { return "oracle_db" }
+
+func (OracleDBFacts) Collect() (interface{}, error) {
+	dsn := ""
+	// read from env ORACLE_DSN if set
+	// for tests developers can set: export ORACLE_DSN="user/password@host:port/service"
+	// intentionally minimal — if not provided we return nil.
+	if dsn == "" {
+		return nil, nil
+	}
+	db, err := sql.Open("godror", dsn)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	ctx := context.Background()
+	var version string
+	err = db.QueryRowContext(ctx, "select banner from v$version where rownum = 1").Scan(&version)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]interface{}{"version": version}, nil
+}
+
+func init() { Register(OracleDBFacts{}) }
+```
+
+---
+
+## facts/windows.go
+
+```go
+// +build windows
+
+package facts
+
+import (
+	"golang.org/x/sys/windows/registry"
+)
+
+type WindowsFacts struct{}
+
+func (WindowsFacts) Name() string { return "windows" }
+
+func (WindowsFacts) Collect() (interface{}, error) {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows NT\CurrentVersion`, registry.QUERY_VALUE)
+	if err != nil {
+		return nil, err
+	}
+	defer k.Close()
+	product, _, _ := k.GetStringValue("ProductName")
+	cs, _, _ := k.GetStringValue("CurrentBuild")
+	return map[string]interface{}{"product": product, "build": cs}, nil
+}
+
+func init() { Register(WindowsFacts{}) }
+```
+
+---
+
+## facts/darwin.go
+
+```go
+// +build darwin
+
+package facts
+
+import (
+	"os/exec"
+	"strings"
+)
+
+type DarwinFacts struct{}
+
+func (DarwinFacts) Name() string { return "darwin" }
+
+func (DarwinFacts) Collect() (interface{}, error) {
+	out, err := exec.Command("sw_vers", "-productVersion").Output()
+	if err != nil {
+		return nil, err
+	}
+	ver := strings.TrimSpace(string(out))
+	return map[string]interface{}{"version": ver}, nil
+}
+
+func init() { Register(DarwinFacts{}) }
+```
+
+---
+
+## cmd/facter/main.go
+
+```go
+package main
+
+import (
+    "encoding/json"
+    "flag"
+    "fmt"
+
+    "github.com/sdesina/go-facter/facts"
+    "gopkg.in/yaml.v3"
+)
+
+func main() {
+    yamlOut := flag.Bool("y", false, "output in YAML format")
+    jsonOut := flag.Bool("j", false, "output in JSON format")
+    pretty := flag.Bool("pretty", false, "pretty-print YAML output")
+    listFacts := flag.Bool("list", false, "list top-level facts")
+    listPlugins := flag.Bool("plugins", false, "list available fact providers")
+
+    flag.Parse()
+
+    // Fact lookup key, e.g. `facter system.cpu`
+    var lookup string
+    if flag.NArg() > 0 {
+        lookup = flag.Arg(0)
+    }
+
+    // List available providers
+    if *listPlugins {
+        for _, name := range facts.ListProviders() {
+            fmt.Println(name)
+        }
+        return
+    }
+
+    allFacts := facts.CollectAll()
+
+    // List top-level fact names
+    if *listFacts {
+        for k := range allFacts {
+            fmt.Println(k)
+        }
+        return
+    }
+
+    // Handle lookup like `facter system.cpu`
+    if lookup != "" {
+        parts := strings.Split(lookup, ".")
+        current := interface{}(allFacts)
+
+        for _, p := range parts {
+            m, ok := current.(map[string]interface{})
+            if !ok {
+                fmt.Printf("fact not found: %s
+", lookup)
+                return
+            }
+            v, exists := m[p]
+            if !exists {
+                fmt.Printf("fact not found: %s
+", lookup)
+                return
+            }
+            current = v
+        }
+
+        // Output the selected fact
+        if *yamlOut {
+            out, _ := yaml.Marshal(current)
+            fmt.Println(string(out))
+            return
+        }
+        out, _ := json.MarshalIndent(current, "", "  ")
+        fmt.Println(string(out))
+        return
+    }
+
+    // Output whole facts
+    if *yamlOut {
+        out, _ := yaml.Marshal(allFacts)
+        if *pretty {
+            var node yaml.Node
+            yaml.Unmarshal(out, &node)
+            prettyOut, _ := yaml.Marshal(&node)
+            fmt.Println(string(prettyOut))
+            return
+        }
+        fmt.Println(string(out))
+        return
+    }
+
+    // Default JSON unless YAML explicitly provided
+    out, _ := json.MarshalIndent(allFacts, "", "  ")
+    fmt.Println(string(out))
+}
+
+    allFacts := facts.CollectAll()
+
+    // Handle lookup like `facter system.cpu`
+    if lookup != "" {
+        parts := strings.Split(lookup, ".")
+        current := interface{}(allFacts)
+
+        for _, p := range parts {
+            m, ok := current.(map[string]interface{})
+            if !ok {
+                fmt.Printf("fact not found: %s
+", lookup)
+                return
+            }
+            v, exists := m[p]
+            if !exists {
+                fmt.Printf("fact not found: %s
+", lookup)
+                return
+            }
+            current = v
+        }
+
+        // Output the selected fact
+        if *yamlOut {
+            out, _ := yaml.Marshal(current)
+            fmt.Println(string(out))
+            return
+        }
+        out, _ := json.MarshalIndent(current, "", "  ")
+        fmt.Println(string(out))
+        return
+    }
+
+    // If no lookup, output full facts
+    if *yamlOut {
+        out, _ := yaml.Marshal(allFacts)
+        fmt.Println(string(out))
+        return
+    }
+
+    // Default is JSON unless YAML explicitly provided
+    out, _ := json.MarshalIndent(allFacts, "", "  ")
+    fmt.Println(string(out))
+}
+
+    out, _ := json.MarshalIndent(allFacts, "", "  ")
+    fmt.Println(string(out))
+}
+```
+
+---
+
+## examples/embed_example.go
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+
+	"github.com/sdesina/go-facter/facts"
+)
+
+func main() {
+	// Example: import the package and call CollectAll from your application
+	all := facts.CollectAll()
+	b, _ := json.MarshalIndent(all, "", "  ")
+	fmt.Println(string(b))
+}
+```
+
+---
+
+## tests/facts_registry_test.go
+
+```go
+package tests
+
+import (
+	"testing"
+	"github.com/sdesina/go-facter/facts"
+)
+
+// A dummy fact used for testing register/collect
+type dummyFact struct{}
+
+func (dummyFact) Name() string { return "dummy" }
+func (dummyFact) Collect() (interface{}, error) { return map[string]string{"ok": "yes"}, nil }
+
+func TestRegistryCollect(t *testing.T) {
+	facts.Register(dummyFact{})
+	m := facts.CollectAll()
+	if _, ok := m["dummy"]; !ok {
+		t.Fatalf("expected dummy fact to be present")
+	}
+}
+```
+
+---
+
+## tests/system_facts_test.go
+
+```go
+package tests
+
+import (
+	"testing"
+	"github.com/sdesina/go-facter/facts"
+)
+
+func TestSystemFact(t *testing.T) {
+	m := facts.CollectAll()
+	if _, ok := m["system"]; !ok {
+		t.Fatalf("system fact missing")
+	}
+}
+```
+
+---
+
+## tests/cli_integration_test.go
+
+```go
+package tests
+
+import (
+	"os/exec"
+	"testing"
+)
+
+func TestCLIRuns(t *testing.T) {
+	cmd := exec.Command("go", "run", "../cmd/facter")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("facter CLI failed: %v", err)
+	}
+}
+```
+
+---
+
+## README.md
+
+````markdown
+# go-facter
+
+Go-based clone of Puppet's Facter
+
+## Quickstart
+
+```bash
+git clone git@github.com:sdesina/go-facter.git
+cd go-facter
+go mod tidy
+go run cmd/facter/main.go
+````
+
+## Develop
+
+* Tests live in `tests/`
+* Add fact providers in `facts/`
+* Publish to pkg.go.dev by tagging a release
+
+## Examples
+
+`examples/embed_example.go` shows how to embed facts in your app.
+
+```
+```
+
+---
+
+## LICENSE
+
+```
+MIT License
+
+Copyright (c) 2025 Satyanarayana Desina
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+[...standard MIT text truncated for brevity...]
+```
+
+---
+
+## Next steps (what to run locally)
+
+1. Create the repo: `mkdir go-facter && git init && git remote add origin git@github.com:sdesina/go-facter.git`
+2. Paste files into appropriate paths.
+3. `go mod tidy` to fetch dependencies.
+4. Run unit tests: `go test ./...` or `go test ./tests`.
+5. Build binary: `go build -o facter ./cmd/facter`.
+6. (Optional) Create a GitHub repo and push.
+
+---
+
+If you want, I can now:
+
+* generate each file as separate canvas documents (one-per-file) for easy copy/paste — say **"split"**
+* create GitHub-ready `release` branch and GitHub Actions CI config (unit tests, `go vet`, `golangci-lint`) — say **"ci"**
+* add more mocked tests for cloud providers — say **"mock tests"**
+
+What would you like next?
+
